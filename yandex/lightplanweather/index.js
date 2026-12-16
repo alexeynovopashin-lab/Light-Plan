@@ -75,7 +75,14 @@ async function fetchUpstream(kind, lat, lon) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT), headers: { 'User-Agent': 'LightPlanWeatherProxy' } });
       const body = await r.text();
-      if (r.status === 200) return { ok: true, body };
+      if (r.status === 200) {
+        const age = Number(r.headers.get('age') || 0) * 1000;
+        const date = Date.parse(r.headers.get('date'));
+        const elapsed = Math.max(age, Number.isFinite(date) ? Date.now() - date : 0);
+        if (Number.isFinite(elapsed) && elapsed < src.ttl) return { ok: true, body, elapsed };
+        last = 'expired';
+        continue;
+      }
       if (r.status >= 400 && r.status < 500 && r.status !== 429) return { ok: false, client: true, status: r.status, body };
       last = `status ${r.status}`;
     } catch (e) { last = String(e.name || e); }
@@ -88,6 +95,8 @@ function respond(entry, acceptsGzip, state) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-LP-Cache': state,
+    // Unix milliseconds of upstream check, never the model's publication time.
+    'X-LP-Fetched-At': String(entry.at),
   };
   if (state === 'stale') headers['X-LP-Stale'] = '1';
   if (acceptsGzip) {
@@ -139,7 +148,7 @@ exports.handler = async (event) => {
 
   const up = await fetchUpstream(kind, lat, lon);
   if (up.ok) {
-    const entry = { body: up.body, gz: zlib.gzipSync(up.body), at: now };
+    const entry = { body: up.body, gz: zlib.gzipSync(up.body), at: now - up.elapsed };
     cache.delete(key);
     cache.set(key, entry);
     while (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value);
