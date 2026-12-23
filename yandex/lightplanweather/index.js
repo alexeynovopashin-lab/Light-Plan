@@ -4,6 +4,8 @@
 // Spec: docs/weather_proxy_reference.md (§ 2, § 3).
 //
 //   GET <function url>?kind=forecast&lat=56.488&lon=84.947   → body of /v1/forecast
+//   GET <function url>?kind=horizon&lat=56.2,55.9,55.7&lon=84.3,83.6,83.0 → low clouds of 1–6 points towards the
+//       sunset and sunrise, a JSON list in the order asked, GMT hours (app 31.3)
 //   GET <function url>?kind=air&lat=56.488&lon=84.947        → body of /v1/air-quality
 // (a direct function link takes no path after the id — "invalid functionID" — hence kind in the query)
 //
@@ -28,6 +30,15 @@ const SOURCES = {
     // The app keeps an answer 60 min and asks again at 55: ours must be older than that by then.
     ttl: 50 * 60 * 1000,
     weight: 1.65, // Open-Meteo counts 11 variables × 21 days as ≈ 1.65 calls (docs formula, not measured)
+  },
+  // Optional extra for the score: an older app never asks, a failed answer costs the app nothing but precision.
+  horizon: {
+    url: 'https://api.open-meteo.com/v1/forecast',
+    params: { hourly: 'cloud_cover_low', forecast_days: '16', past_days: '5', timezone: 'GMT' },
+    ttl: 50 * 60 * 1000,
+    weight: 1, // per point
+    points: 6,
+    share: 0.5, // may use at most this part of the daily ceiling: the forecast itself comes first
   },
   air: {
     url: 'https://air-quality-api.open-meteo.com/v1/air-quality',
@@ -68,9 +79,16 @@ function parseCoord(v, lim) {
   return Math.abs(n) <= lim ? Math.round(n * 100) / 100 : null;
 }
 
+// "56.2,55.9" → ["56.2", "55.9"], one decimal (≈ 11 km, about the model grid); null if anything is off.
+function parseList(v, lim, max) {
+  if (typeof v !== 'string' || v.length > 120) return null;
+  const parts = v.split(',').map(s => parseCoord(s, lim));
+  return parts.length <= max && parts.every(n => n !== null) ? parts.map(n => n.toFixed(1)) : null;
+}
+
 async function fetchUpstream(kind, lat, lon) {
   const src = SOURCES[kind];
-  const url = `${src.url}?${new URLSearchParams({ latitude: lat.toFixed(2), longitude: lon.toFixed(2), ...src.params })}`;
+  const url = `${src.url}?${new URLSearchParams({ latitude: lat, longitude: lon, ...src.params })}`;
   let last = 'upstream';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -129,23 +147,31 @@ exports.handler = async (event) => {
   const q = event.queryStringParameters || {};
   const kind = q.kind;
   if (!Object.hasOwn(SOURCES, kind)) return fail(400, 'unknown kind: use kind=forecast or kind=air');
-  const lat = parseCoord(q.lat, 90);
-  const lon = parseCoord(q.lon, 180);
+  const src = SOURCES[kind];
+  let lat, lon, weight = src.weight;
+  if (src.points) {
+    const la = parseList(q.lat, 90, src.points), lo = parseList(q.lon, 180, src.points);
+    if (!la || !lo || la.length !== lo.length) return fail(400, `horizon takes 1-${src.points} points`);
+    lat = la.join(','); lon = lo.join(','); weight *= la.length;
+  } else {
+    const la = parseCoord(q.lat, 90), lo = parseCoord(q.lon, 180);
+    lat = la === null ? null : la.toFixed(2); lon = lo === null ? null : lo.toFixed(2);
+  }
   if (lat === null) return fail(400, 'Latitude must be a number in range of -90 to 90°.');
   if (lon === null) return fail(400, 'Longitude must be a number in range of -180 to 180°.');
 
   const acceptsGzip = /\bgzip\b/.test(h['accept-encoding'] || '');
-  const key = `${kind}|${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const key = `${kind}|${lat},${lon}`;
   const cached = cache.get(key);
   if (cached && now - cached.at < SOURCES[kind].ttl) return respond(cached, acceptsGzip, 'hit');
 
   const stale = cached && now - cached.at < STALE_MAX ? cached : null;
-  if (spent + SOURCES[kind].weight > DAILY_CAP) {
+  if (spent + weight > DAILY_CAP * (src.share || 1)) {
     if (stale) return respond(stale, acceptsGzip, 'stale');
     const secondsToMidnight = Math.ceil((Date.parse(today) + 86400000 - now) / 1000);
     return fail(429, 'daily ceiling', { 'Retry-After': String(secondsToMidnight) });
   }
-  spent += SOURCES[kind].weight;
+  spent += weight;
 
   const up = await fetchUpstream(kind, lat, lon);
   if (up.ok) {
