@@ -25,13 +25,14 @@ const SOURCES = {
       hourly: 'cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,relative_humidity_2m,temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,weather_code',
       forecast_days: '16', past_days: '5', timezone: 'auto', windspeed_unit: 'ms',
     },
-    ttl: 60 * 60 * 1000, // models refresh about hourly
+    // The app keeps an answer 60 min and asks again at 55: ours must be older than that by then.
+    ttl: 50 * 60 * 1000,
     weight: 1.65, // Open-Meteo counts 11 variables × 21 days as ≈ 1.65 calls (docs formula, not measured)
   },
   air: {
     url: 'https://air-quality-api.open-meteo.com/v1/air-quality',
     params: { hourly: 'aerosol_optical_depth,dust', forecast_days: '5', timezone: 'auto' },
-    ttl: 3 * 60 * 60 * 1000,
+    ttl: 170 * 60 * 1000, // the app: 180 min, asks again at 175
     weight: 1,
   },
 };

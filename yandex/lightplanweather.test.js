@@ -17,7 +17,7 @@ test('a hit retains upstream age, including gzip; stale remains labelled', async
     ? new Response('{}', { headers: { Age: '10' } })
     : new Response('', { status: 503 }));
 
-  for (const [kind, ttl] of [['forecast', 3600000], ['air', 10800000]]) {
+  for (const [kind, ttl] of [['forecast', 3000000], ['air', 10200000]]) {
     const at = now - 10000;
     const get = gzip => handler({
       headers: { 'X-LP-Key': 'fixture', 'Accept-Encoding': gzip ? 'gzip' : '' },
